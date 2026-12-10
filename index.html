@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>CHOPE! Lunch Rush</title>
+<style>
+  :root { --bg:#1a1208; --fg:#fff6e5; --accent:#ffb627; --red:#ff5a4e; --green:#3ddc84; --muted:#b8a78a; --card:#2a1f10; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+         text-align:center; min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:16px;
+         -webkit-tap-highlight-color:transparent; user-select:none; -webkit-user-select:none; }
+  h1 { font-size:clamp(30px,8vw,60px); margin:4px 0 0; letter-spacing:2px; }
+  .sub { color:var(--muted); margin:4px 0 8px; font-size:14px; }
+  #status { font-size:clamp(20px,5vw,34px); font-weight:800; min-height:1.4em; margin:6px 0; }
+  #clock { font-variant-numeric:tabular-nums; font-size:clamp(72px,24vw,200px); font-weight:900; line-height:1; margin:4px 0; color:var(--accent); }
+  #btn { width:min(72vw,300px); aspect-ratio:1; border-radius:50%; border:6px solid #3a2c17; font-size:clamp(40px,12vw,68px);
+         font-weight:900; background:var(--card); color:var(--muted); touch-action:manipulation; cursor:pointer; }
+  #btn.ready { background:var(--accent); color:#1a1208; border-color:#fff3; box-shadow:0 0 60px var(--accent); }
+  #btn:active { transform:scale(.96); }
+  #me { min-height:1.5em; font-size:22px; margin:10px 0 0; font-weight:800; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; width:min(100%,960px); margin-top:14px; text-align:left; }
+  .card { background:var(--card); border-radius:12px; padding:12px 14px; }
+  .card h3 { margin:0 0 8px; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:1px; }
+  ol { margin:0; padding-left:22px; } li { margin:3px 0; font-variant-numeric:tabular-nums; }
+  #feed { max-height:170px; overflow:hidden; font-size:15px; line-height:1.5; }
+  .early { color:var(--red); } .good { color:var(--green); } .muted { color:var(--muted); }
+  #nickbox { display:flex; gap:8px; margin:12px 0; justify-content:center; }
+  input { font-size:18px; padding:10px 12px; border-radius:8px; border:0; width:210px; }
+  .small { font-size:18px; padding:10px 16px; border-radius:8px; border:0; background:var(--accent); font-weight:800; cursor:pointer; }
+  .hidden { display:none !important; }
+  @media (max-width:720px) { .grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+  <h1>🧻 CHOPE!</h1>
+  <div class="sub">Auntie opens the table at 0.000. Fastest tap wins. Too early = KIASU.</div>
+
+  <div id="nickbox" class="hidden">
+    <input id="nick" maxlength="16" placeholder="Your nickname" autocomplete="off">
+    <button class="small" id="save">Join</button>
+  </div>
+
+  <div id="status">Connecting…</div>
+  <div id="clock">—</div>
+  <button id="btn" class="play">CHOPE</button>
+  <div id="me"></div>
+
+  <div class="grid">
+    <div class="card"><h3>Live taps</h3><div id="feed" class="muted">Waiting for the lunch crowd…</div></div>
+    <div class="card"><h3>Last round</h3><ol id="last"></ol></div>
+    <div class="card"><h3>Top chopers</h3><ol id="board"></ol></div>
+  </div>
+
+<script type="module">
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm';
+
+// ⬇️ Paste your project values (Supabase → Project Settings → API)
+const SUPABASE_URL = 'https://ubaqaussmpgmxgokcnuh.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_cwby9kuszS4XCtNvou1N-g_irN1wrmN';
+
+const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const $ = (id) => document.getElementById(id);
+const SCREEN = new URLSearchParams(location.search).has('screen'); // big-screen mode: ?screen
+const BLIND_S = 1.5;      // hide the digits for the last 1.5 s
+const RESULT_HOLD = 3500; // show results this long before the next round
+
+let offset = 0, round = null, tapped = false, resultsFor = null, lastNextReq = 0;
+let nick = '';
+try { nick = localStorage.getItem('chope-nick') || ''; } catch {}
+
+// ---------- clock sync with Postgres ----------
+async function syncClock() {
+  let best = Infinity;
+  for (let i = 0; i < 5; i++) {
+    const t0 = Date.now();
+    const { data, error } = await sb.rpc('server_now');
+    const t1 = Date.now();
+    if (error) continue;
+    if (t1 - t0 < best) { best = t1 - t0; offset = new Date(data).getTime() - (t0 + t1) / 2; }
+  }
+}
+const now = () => Date.now() + offset;
+
+// ---------- rounds ----------
+function setRound(r) {
+  if (!r || !r.id) return;
+  if (round && r.id <= round.id) return;
+  round = r; tapped = false;
+  $('me').textContent = ''; $('me').className = '';
+  $('feed').innerHTML = '<span class="muted">Waiting for taps…</span>';
+}
+
+async function requestNext() {
+  if (Date.now() - lastNextReq < 1000) return;
+  lastNextReq = Date.now();
+  const { data } = await sb.rpc('next_round');
+  setRound(data);
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  if (!round) return;
+  const t = now(), open = Date.parse(round.opens_at), close = Date.parse(round.closes_at);
+  const btn = $('btn');
+  if (t < open) {
+    const s = (open - t) / 1000;
+    $('clock').textContent = s > BLIND_S ? s.toFixed(1) : '???';
+    $('status').textContent = s > BLIND_S ? 'Auntie opening the table in…' : 'Wait for it… 👀';
+    btn.classList.remove('ready'); btn.textContent = 'CHOPE';
+  } else if (t < close) {
+    $('clock').textContent = '0.0';
+    $('status').textContent = 'CHOPE NOW!!';
+    btn.classList.add('ready'); btn.textContent = 'CHOPE!';
+  } else {
+    btn.classList.remove('ready'); btn.textContent = 'CHOPE';
+    if (resultsFor !== round.id) { resultsFor = round.id; setTimeout(() => showResults(round.id), 400); }
+    if (t > close + RESULT_HOLD) requestNext();
+  }
+}
+
+// ---------- tapping ----------
+async function doTap(e) {
+  e.preventDefault();
+  if (SCREEN || !round || tapped) return;
+  if (!nick) { $('nick').focus(); return; }
+  tapped = true;
+  const { data, error } = await sb.rpc('tap', { p_nick: nick });
+  const me = $('me');
+  if (error) { me.textContent = 'Round closed liao 😅'; me.className = 'muted'; return; }
+  if (!data || data.diff_ms == null) { me.textContent = 'Already tapped this round'; me.className = 'muted'; return; }
+  const d = data.diff_ms;
+  if (d < 0) { me.textContent = `KIASU! ${d} ms. Auntie chase you away 😤`; me.className = 'early'; }
+  else { me.textContent = `+${d} ms`; me.className = 'good'; }
+}
+$('btn').addEventListener('pointerdown', doTap);
+
+// ---------- live feed + results ----------
+function onTap(t) {
+  if (!round || t.round_id !== round.id) return;
+  const feed = $('feed');
+  if (feed.querySelector('.muted')) feed.innerHTML = '';
+  const line = document.createElement('div');
+  line.className = t.diff_ms < 0 ? 'early' : 'good';
+  line.textContent = t.diff_ms < 0 ? `😤 ${t.nick} kiasu (${t.diff_ms} ms)` : `🧻 ${t.nick} +${t.diff_ms} ms`;
+  feed.prepend(line);
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+
+async function showResults(id) {
+  const { data } = await sb.from('taps').select('nick,diff_ms').eq('round_id', id).order('diff_ms');
+  const taps = data || [];
+  const valid = taps.filter((t) => t.diff_ms >= 0);
+  const kiasu = taps.length - valid.length;
+  if (round && round.id === id) {
+    $('clock').textContent = valid[0] ? `${valid[0].diff_ms}ms` : '—';
+    $('status').textContent = valid[0] ? `🧻 ${valid[0].nick} choped the table!`
+      : (taps.length ? 'Everyone too kiasu. Nobody gets the table 😂' : 'Nobody came… tap faster next round!');
+  }
+  $('last').innerHTML = valid.slice(0, 5).map((t) => `<li>${esc(t.nick)} <span class="good">+${t.diff_ms} ms</span></li>`).join('')
+    + (kiasu ? `<li class="early" style="list-style:none;margin-left:-22px">😤 ${kiasu} kiasu disqualified</li>` : '');
+  loadBoard();
+}
+
+async function loadBoard() {
+  const { data } = await sb.from('leaderboard').select('*');
+  $('board').innerHTML = (data || []).map((r) =>
+    `<li>${esc(r.nick)}: <b>${r.wins}</b> 🧻 <span class="muted">(best ${r.best_ms} ms)</span></li>`).join('');
+}
+
+// ---------- nickname ----------
+function showNick() {
+  if (SCREEN) return;
+  $('nickbox').classList.toggle('hidden', !!nick);
+  $('btn').classList.toggle('hidden', !nick);
+}
+$('save').onclick = () => {
+  const v = $('nick').value.trim().slice(0, 16);
+  if (!v) return;
+  nick = v;
+  try { localStorage.setItem('chope-nick', v); } catch {}
+  showNick();
+};
+$('nick').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('save').click(); });
+
+// ---------- boot ----------
+if (SCREEN) $('btn').classList.add('hidden');
+showNick();
+await syncClock();
+sb.channel('chope')
+  .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'rounds' }, (p) => setRound(p.new))
+  .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'taps' }, (p) => onTap(p.new))
+  .subscribe();
+const { data: latest } = await sb.from('rounds').select('*').order('id', { ascending: false }).limit(1);
+if (latest && latest[0]) setRound(latest[0]);
+if (!round || now() > Date.parse(round.closes_at)) await requestNext();
+loadBoard();
+setInterval(syncClock, 30000);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
